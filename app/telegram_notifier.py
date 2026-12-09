@@ -218,7 +218,7 @@ async def _run():
 async def send_test_message() -> list[dict]:
     """Untuk POST /notifications/telegram/test: kirim pesan uji ke semua chat."""
     text = (
-        "🔔 <b>Tes notifikasi KAWAL</b>\n"
+        "🔔 <b>Tes notifikasi Skripsi GPS</b>\n"
         f"Waktu: {_fmt_time(datetime.now(timezone.utc))}\n"
         "Kalau pesan ini masuk, notifikasi tamper/offline/online/kuota akan dikirim ke chat ini."
     )
