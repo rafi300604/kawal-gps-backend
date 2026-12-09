@@ -51,6 +51,7 @@ Produksi: `https://mqttskripsigps.jejakpintar.cloud` (API) dan `mqttskripsigps.j
 │   ├── gps_mqtt_client.py  # subscriber MQTT: telemetry, cmd-ack, status + pengirim perintah
 │   ├── telemetry.py        # decode payload 17 byte, simpan telemetry, buat alert, status online
 │   ├── commands.py         # validasi & siklus hidup perintah ke alat
+│   ├── telegram_notifier.py # kirim alert tamper/offline/online/kuota ke Telegram
 │   ├── models.py           # tabel SQLAlchemy
 │   ├── schemas.py          # skema request/response (Pydantic)
 │   ├── auth.py             # X-API-Key, X-Admin-Key, JWT login
@@ -103,6 +104,7 @@ Jalur MQTT tidak memakai header di atas: alat login ke broker dengan username/pa
 | GET | `/devices/{sn}/alerts` | X-Admin-Key | Notifikasi terbaru (`limit`, maks 100) |
 | POST | `/devices/{sn}/commands` | X-Admin-Key | Kirim perintah ke alat |
 | GET | `/devices/{sn}/commands` | X-Admin-Key | Status perintah (`limit`, maks 100) |
+| POST | `/notifications/telegram/test` | X-Admin-Key | Kirim pesan uji ke semua chat Telegram |
 | POST | `/auth/login` | – | Email + password → JWT (berlaku 30 hari) |
 | GET / PATCH | `/users/me` | JWT | Profil sendiri |
 | GET / POST | `/users` | JWT admin | Daftar / buat pengguna |
@@ -194,6 +196,48 @@ Pengiriman: perintah dipublish **retained** dan diulang tiap 2 menit sampai diba
 koneksi MQTT kira-kira tiap 60 detik dan menyambung ulang kalau putus, jadi perintah biasanya diterima
 dalam ±1 menit. Setelah dibalas atau kedaluwarsa, retained dihapus.
 
+## Notifikasi Telegram
+
+Setiap alert di tabel `device_alerts` (yang juga memunculkan pop-up di app) dikirim ke Telegram oleh
+`app/telegram_notifier.py`. Tidak ada perubahan di firmware maupun app.
+
+| Alert | Isi pesan Telegram |
+|---|---|
+| `tamper` | 🚨 alat diusik: waktu (WIB), posisi + tautan Google Maps, kecepatan, jalur data, lalu pin peta. Satu pesan per kejadian: alert tamper berikutnya dari device yang sama dalam 60 detik tidak dikirim lagi. Simulasi `test_tamper` ditandai 🧪 [UJI] tanpa pin peta. |
+| `offline` | ⚠️ koneksi terputus: posisi terakhir dan waktu data terakhir |
+| `online` | ✅ tersambung kembali |
+| `low_quota` | 📶 kuota SIM diduga habis |
+
+`remote_alarm` tidak dikirim, karena dipicu sendiri oleh admin.
+
+Cara kerja: tugas latar memeriksa alert baru tiap 2 detik dan mengirimnya lewat Telegram Bot API (gratis,
+tanpa library tambahan). Saat API start, pengiriman dimulai dari alert terbaru, sehingga riwayat lama tidak
+dikirim ulang. Gangguan sementara (jaringan, HTTP 5xx/429) dicoba lagi. Alert yang lebih tua dari 10 menit
+dilewati, supaya tidak ada banjir pesan basi. Kalau Telegram bermasalah, penyimpanan telemetry tetap jalan.
+
+### Menyiapkan bot (sekali)
+
+1. Di Telegram, chat **@BotFather**, kirim `/newbot`, lalu ikuti langkahnya. Simpan token yang diberikan
+   (bentuknya `123456789:AA...`). Token ini rahasia: jangan di-commit atau dikirim ke chat.
+2. Setiap penerima membuka bot barunya dan menekan **Start**. Untuk grup: tambahkan bot ke grup, lalu kirim
+   satu pesan apa saja di grup.
+3. Ambil chat id. Buka `https://api.telegram.org/bot<TOKEN>/getUpdates` di browser dan cari `"chat":{"id":...}`.
+   Chat pribadi berupa angka positif, grup berupa angka negatif (mis. `-1001234567890`).
+4. Isi env stack di Portainer:
+   ```
+   TELEGRAM_BOT_TOKEN=123456789:AA...
+   TELEGRAM_CHAT_IDS=111111111,-1001234567890
+   ```
+5. Redeploy stack, lalu jalankan `nginx -s reload`. Log API harus memuat `[telegram] Notifikasi aktif`.
+6. Uji:
+   ```bash
+   curl -X POST https://$DOMAIN/notifications/telegram/test -H "X-Admin-Key: <ADMIN_API_KEY>"
+   # -> {"results":[{"chatId":"111111111","status":"ok","detail":""}]}
+   ```
+   `status: fail` dengan `HTTP 400 Bad Request: chat not found` berarti chat id salah atau penerima belum
+   menekan Start. `HTTP 401` berarti token salah. Uji ujung-ke-ujung: kirim perintah `test_tamper`,
+   dan pesan 🧪 [UJI] harus masuk dalam beberapa detik.
+
 ## Setup
 
 ### 1. Env
@@ -208,6 +252,7 @@ cp .env.example .env
   python3 -c "import secrets; print(secrets.token_urlsafe(32))"
   ```
 - `GPS_MQTT_BROKER` / `GPS_MQTT_INTERNAL_PORT` — default `mqtt` / `1883` (broker di stack ini).
+- `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_IDS` (opsional) — notifikasi Telegram, lihat bagian berikut.
 - `MQTT_CONFIG_DIR` (opsional) — folder config broker di host, default `/opt/kawal-gps/mqtt/config`.
 
 ### 2. Broker MQTT (sekali, di VPS)
@@ -270,4 +315,6 @@ Commit file baru di `alembic/versions/`.
   Perbaikannya: username per alat + ACL `%u`.
 - `ADMIN_API_KEY` ikut tertanam di build app (endpoint baca device tidak memakai auth per pengguna), jadi
   build app tidak boleh disebarkan publik.
+- Notifikasi Telegram dikirim ke semua chat di `TELEGRAM_CHAT_IDS` untuk semua alat. Belum ada pengaturan
+  penerima per alat atau per pengguna.
 - Belum ada rate limiting per alat dan backup terjadwal volume database (mis. `pg_dump` via cron).

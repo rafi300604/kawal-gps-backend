@@ -64,6 +64,10 @@ services:
       GPS_MQTT_TLS: "false"
       GPS_MQTT_CLIENT_ID: ${GPS_MQTT_CLIENT_ID:-kawal-gps-backend-sub}
 
+      # --- Notifikasi Telegram (app/telegram_notifier.py). Kosong = mati. ---
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_IDS: ${TELEGRAM_CHAT_IDS:-}
+
     expose:
       - "8000"
 
