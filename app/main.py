@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import models, schemas, telemetry
+from . import models, schemas, telemetry, telegram_notifier
 from .auth import (
     create_access_token,
     get_current_user,
@@ -37,11 +37,13 @@ async def startup_event():
     loop = asyncio.get_running_loop()
     print("[startup] starting MQTT client...", flush=True)
     start_mqtt_client(loop=loop)
+    telegram_notifier.start_notifier(loop)
 
 
 @app.on_event("shutdown")
 async def shutdown_event():
     print("[shutdown] stopping MQTT client...", flush=True)
+    telegram_notifier.stop_notifier()
     stop_mqtt_client()
 
 
@@ -159,6 +161,16 @@ async def list_device_alerts(sn: str, limit: int = 20, db: AsyncSession = Depend
         .limit(min(limit, 100))
     )
     return result.scalars().all()
+
+
+@app.post("/notifications/telegram/test", dependencies=[Depends(require_admin)])
+async def telegram_test():
+    """Kirim pesan uji ke semua chat di TELEGRAM_CHAT_IDS, untuk memastikan
+    token dan chat id benar setelah deploy. Hasil per chat: ok / retry
+    (gangguan sementara) / fail (token atau chat id salah, bot diblokir)."""
+    if not telegram_notifier.is_configured():
+        raise HTTPException(status_code=503, detail="TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_IDS belum diset di server")
+    return {"results": await telegram_notifier.send_test_message()}
 
 
 @app.post(
