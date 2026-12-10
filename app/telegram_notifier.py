@@ -37,6 +37,11 @@ STALE_AFTER = timedelta(minutes=10)
 # (bisa beberapa dalam hitungan detik). Ke Telegram cukup satu pesan per
 # kejadian; pop-up di app tetap menerima semuanya.
 TAMPER_COOLDOWN = timedelta(seconds=60)
+# Alat yang sinyalnya lemah bisa putus-sambung tiap puluhan detik. Pop-up app
+# tetap menampilkan semuanya, tapi ke Telegram "offline" baru dikirim kalau
+# tidak disusul "online" dalam jeda ini; pasangan offline->online yang lebih
+# singkat dibuang dua-duanya.
+OFFLINE_CONFIRM = timedelta(minutes=2)
 NOTIFY_TYPES = {"tamper", "offline", "online", "low_quota"}
 WIB = timezone(timedelta(hours=7), "WIB")
 _HTTP_TIMEOUT_S = 10
@@ -133,6 +138,7 @@ def build_message(alert: models.DeviceAlert, device: models.Device | None) -> st
             "⚠️ <b>Koneksi alat terputus</b>",
             head_device,
             when,
+            f"Tidak tersambung lebih dari {int(OFFLINE_CONFIRM.total_seconds() // 60)} menit. "
             "Kemungkinan daya dicabut atau sinyal hilang.",
             *_position_lines(device, "Posisi terakhir"),
             f"Data terakhir: {_fmt_time(device.last_transmitted_at if device else None)}",
@@ -171,6 +177,7 @@ async def _run():
     async with async_session() as db:
         cursor = (await db.execute(select(func.max(models.DeviceAlert.id)))).scalar() or 0
     last_tamper: dict[str, datetime] = {}
+    pending_offline: dict[str, tuple[models.DeviceAlert, datetime]] = {}
     never = datetime.min.replace(tzinfo=timezone.utc)
     print(f"[telegram] Notifikasi aktif, mulai setelah alert id {cursor}", flush=True)
 
@@ -195,6 +202,11 @@ async def _run():
                         skip = "sudah basi"
                     elif alert.type == "tamper" and now - last_tamper.get(alert.device_sn, never) < TAMPER_COOLDOWN:
                         skip = "masih dalam jeda tamper 60 s"
+                    elif alert.type == "offline":
+                        pending_offline[alert.device_sn] = (alert, created)
+                        skip = "ditahan, menunggu konfirmasi offline 2 menit"
+                    elif alert.type == "online" and pending_offline.pop(alert.device_sn, None) is not None:
+                        skip = "putus-sambung singkat (offline belum dikirim)"
                     if skip is None:
                         device = (await db.execute(
                             select(models.Device).where(models.Device.sn == alert.device_sn)
@@ -208,6 +220,22 @@ async def _run():
                     else:
                         print(f"[telegram] Alert {alert.id} ({alert.type}) dilewati: {skip}", flush=True)
                     cursor = alert.id
+
+                # Offline yang sudah lewat jeda konfirmasi tanpa disusul online.
+                for sn, (alert, created) in list(pending_offline.items()):
+                    if datetime.now(timezone.utc) - created < OFFLINE_CONFIRM:
+                        continue
+                    device = (await db.execute(
+                        select(models.Device).where(models.Device.sn == sn)
+                    )).scalar_one_or_none()
+                    if device is not None and device.online:
+                        pending_offline.pop(sn)  # sudah online lagi lewat jalur lain
+                        continue
+                    if await _notify(alert, device):
+                        print(f"[telegram] Alert {alert.id} gagal sementara; dicoba lagi", flush=True)
+                        break
+                    pending_offline.pop(sn)
+                    print(f"[telegram] Alert {alert.id} (offline {sn}) terkirim setelah konfirmasi", flush=True)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

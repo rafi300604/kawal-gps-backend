@@ -204,7 +204,7 @@ Setiap alert di tabel `device_alerts` (yang juga memunculkan pop-up di app) diki
 | Alert | Isi pesan Telegram |
 |---|---|
 | `tamper` | 🚨 alat diusik: waktu (WIB), posisi + tautan Google Maps, kecepatan, jalur data, lalu pin peta. Satu pesan per kejadian: alert tamper berikutnya dari device yang sama dalam 60 detik tidak dikirim lagi. Simulasi `test_tamper` ditandai 🧪 [UJI] tanpa pin peta. |
-| `offline` | ⚠️ koneksi terputus: posisi terakhir dan waktu data terakhir |
+| `offline` | ⚠️ koneksi terputus: posisi terakhir dan waktu data terakhir. Baru dikirim kalau alat tetap offline lebih dari 2 menit. Putus-sambung yang lebih singkat (sinyal lemah) tidak dikirim, baik offline maupun online-nya. Pop-up app tidak terpengaruh. |
 | `online` | ✅ tersambung kembali |
 | `low_quota` | 📶 kuota SIM diduga habis |
 
