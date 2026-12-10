@@ -1,20 +1,11 @@
-"""Notifikasi Telegram untuk alert device (tamper, offline, online, kuota).
+"""Kanal notifikasi Telegram untuk alert device (tamper, offline, online, kuota).
 
-Sumber kejadiannya tabel `device_alerts` -- tabel yang sama yang dibaca app
-untuk pop-up. Jadi apa pun yang memunculkan pop-up di app (telemetry lewat
-MQTT maupun HTTP, Last Will "offline" dari broker) otomatis juga dikirim ke
-Telegram, tanpa menyentuh jalur ingest. Kalau Telegram lambat atau gagal,
-penyimpanan telemetry tidak ikut tertahan.
-
-Cara kerja: tugas latar membaca alert baru (id > kursor) tiap POLL_S detik,
-lalu mengirimnya ke semua chat di TELEGRAM_CHAT_IDS lewat Bot API. Kursor
-mulai dari alert terakhir saat API start, jadi restart tidak mengirim ulang
-riwayat lama. Gangguan sementara (jaringan, 5xx, 429) dicoba lagi di putaran
-berikutnya; alert yang sudah lebih tua dari STALE_AFTER dilewati supaya tidak
-ada banjir pesan basi setelah gangguan panjang.
+Penyaringan (jeda tamper, konfirmasi offline, coba ulang, kursor) ada di
+app/alert_notifier.py; modul ini hanya menyusun pesan dan mengirimnya lewat
+Telegram Bot API ke semua chat di TELEGRAM_CHAT_IDS. Jenis yang dikirim: TYPES.
 
 Konfigurasi (env):
-  TELEGRAM_BOT_TOKEN  token dari @BotFather. Kosong = fitur mati.
+  TELEGRAM_BOT_TOKEN  token dari @BotFather. Kosong = kanal mati.
   TELEGRAM_CHAT_IDS   satu atau beberapa chat id dipisah koma (chat pribadi
                       atau grup; id grup diawali tanda minus).
 """
@@ -23,30 +14,17 @@ import json
 import os
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from html import escape
 
-from sqlalchemy import func, select
+from . import alert_notifier, models
+from .alert_notifier import fmt_time, is_test_tamper
 
-from . import models
-from .database import async_session
-
-POLL_S = 2
-STALE_AFTER = timedelta(minutes=10)
-# Firmware membuat satu alert tamper per titik data selama alarm berbunyi
-# (bisa beberapa dalam hitungan detik). Ke Telegram cukup satu pesan per
-# kejadian; pop-up di app tetap menerima semuanya.
-TAMPER_COOLDOWN = timedelta(seconds=60)
-# Alat yang sinyalnya lemah bisa putus-sambung tiap puluhan detik. Pop-up app
-# tetap menampilkan semuanya, tapi ke Telegram "offline" baru dikirim kalau
-# tidak disusul "online" dalam jeda ini; pasangan offline->online yang lebih
-# singkat dibuang dua-duanya.
-OFFLINE_CONFIRM = timedelta(minutes=2)
-NOTIFY_TYPES = {"tamper", "offline", "online", "low_quota"}
-WIB = timezone(timedelta(hours=7), "WIB")
 _HTTP_TIMEOUT_S = 10
-
-_TASK: asyncio.Task | None = None
+# Hanya alat diusik (10 Des 2026): pesan tersambung/terputus/kuota dihentikan
+# supaya grup tidak kebanjiran pesan. Tambahkan "offline", "online",
+# "low_quota" di sini untuk menyalakannya lagi.
+TYPES = {"tamper"}
 
 
 def _config() -> tuple[str, list[str]]:
@@ -70,7 +48,7 @@ def _call_api(token: str, method: str, params: dict) -> tuple[str, str]:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_S) as resp:
+        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_S):
             return "ok", ""
     except urllib.error.HTTPError as exc:
         try:
@@ -99,14 +77,6 @@ async def _send(method: str, params_per_chat: dict) -> tuple[bool, list[dict]]:
     return retry, results
 
 
-def _fmt_time(value: datetime | None) -> str:
-    if value is None:
-        return "-"
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(WIB).strftime("%d-%m-%Y %H:%M:%S WIB")
-
-
 def _position_lines(device: models.Device | None, label: str) -> list[str]:
     if device is None or device.last_lat is None or device.last_lng is None:
         return [f"{label}: belum ada data"]
@@ -123,10 +93,10 @@ def _position_lines(device: models.Device | None, label: str) -> list[str]:
 def build_message(alert: models.DeviceAlert, device: models.Device | None) -> str:
     name = f" ({escape(device.name)})" if device is not None and device.name else ""
     head_device = f"Alat: <b>{escape(alert.device_sn)}</b>{name}"
-    when = f"Waktu: {_fmt_time(alert.created_at)}"
+    when = f"Waktu: {fmt_time(alert.created_at)}"
 
     if alert.type == "tamper":
-        test = alert.message.startswith("[UJI]")
+        test = is_test_tamper(alert)
         title = "🧪 <b>[UJI] Simulasi tamper</b>" if test else "🚨 <b>PERINGATAN: alat diusik!</b>"
         lines = [title, head_device, when, *_position_lines(device, "Posisi")]
         if test:
@@ -138,10 +108,10 @@ def build_message(alert: models.DeviceAlert, device: models.Device | None) -> st
             "⚠️ <b>Koneksi alat terputus</b>",
             head_device,
             when,
-            f"Tidak tersambung lebih dari {int(OFFLINE_CONFIRM.total_seconds() // 60)} menit. "
+            f"Tidak tersambung lebih dari {alert_notifier.offline_confirm_minutes()} menit. "
             "Kemungkinan daya dicabut atau sinyal hilang.",
             *_position_lines(device, "Posisi terakhir"),
-            f"Data terakhir: {_fmt_time(device.last_transmitted_at if device else None)}",
+            f"Data terakhir: {fmt_time(device.last_transmitted_at if device else None)}",
         ]
     elif alert.type == "online":
         lines = ["✅ <b>Alat tersambung kembali</b>", head_device, when, *_position_lines(device, "Posisi")]
@@ -157,7 +127,7 @@ def build_message(alert: models.DeviceAlert, device: models.Device | None) -> st
     return "\n".join(lines)
 
 
-async def _notify(alert: models.DeviceAlert, device: models.Device | None) -> bool:
+async def notify(alert: models.DeviceAlert, device: models.Device | None) -> bool:
     """Kirim satu alert. True kalau perlu dicoba lagi nanti."""
     retry, _ = await _send(
         "sendMessage",
@@ -167,105 +137,25 @@ async def _notify(alert: models.DeviceAlert, device: models.Device | None) -> bo
         return True
     # Pin peta di bawah pesan tamper asli, supaya lokasi langsung terlihat
     # tanpa membuka tautan. Gagal di sini tidak mengulang pesan utamanya.
-    if (alert.type == "tamper" and not alert.message.startswith("[UJI]")
+    if (alert.type == "tamper" and not is_test_tamper(alert)
             and device is not None and device.last_lat is not None and device.last_lng is not None):
         await _send("sendLocation", {"latitude": device.last_lat, "longitude": device.last_lng})
     return False
-
-
-async def _run():
-    async with async_session() as db:
-        cursor = (await db.execute(select(func.max(models.DeviceAlert.id)))).scalar() or 0
-    last_tamper: dict[str, datetime] = {}
-    pending_offline: dict[str, tuple[models.DeviceAlert, datetime]] = {}
-    never = datetime.min.replace(tzinfo=timezone.utc)
-    print(f"[telegram] Notifikasi aktif, mulai setelah alert id {cursor}", flush=True)
-
-    while True:
-        try:
-            async with async_session() as db:
-                alerts = (await db.execute(
-                    select(models.DeviceAlert)
-                    .where(models.DeviceAlert.id > cursor)
-                    .order_by(models.DeviceAlert.id)
-                    .limit(50)
-                )).scalars().all()
-                for alert in alerts:
-                    now = datetime.now(timezone.utc)
-                    created = alert.created_at
-                    if created.tzinfo is None:
-                        created = created.replace(tzinfo=timezone.utc)
-                    skip = None
-                    if alert.type not in NOTIFY_TYPES:
-                        skip = "tipe tidak dikirim"
-                    elif now - created > STALE_AFTER:
-                        skip = "sudah basi"
-                    elif alert.type == "tamper" and now - last_tamper.get(alert.device_sn, never) < TAMPER_COOLDOWN:
-                        skip = "masih dalam jeda tamper 60 s"
-                    elif alert.type == "offline":
-                        pending_offline[alert.device_sn] = (alert, created)
-                        skip = "ditahan, menunggu konfirmasi offline 2 menit"
-                    elif alert.type == "online" and pending_offline.pop(alert.device_sn, None) is not None:
-                        skip = "putus-sambung singkat (offline belum dikirim)"
-                    if skip is None:
-                        device = (await db.execute(
-                            select(models.Device).where(models.Device.sn == alert.device_sn)
-                        )).scalar_one_or_none()
-                        if await _notify(alert, device):
-                            print(f"[telegram] Alert {alert.id} gagal sementara; dicoba lagi", flush=True)
-                            break
-                        if alert.type == "tamper":
-                            last_tamper[alert.device_sn] = now
-                        print(f"[telegram] Alert {alert.id} ({alert.type} {alert.device_sn}) terkirim", flush=True)
-                    else:
-                        print(f"[telegram] Alert {alert.id} ({alert.type}) dilewati: {skip}", flush=True)
-                    cursor = alert.id
-
-                # Offline yang sudah lewat jeda konfirmasi tanpa disusul online.
-                for sn, (alert, created) in list(pending_offline.items()):
-                    if datetime.now(timezone.utc) - created < OFFLINE_CONFIRM:
-                        continue
-                    device = (await db.execute(
-                        select(models.Device).where(models.Device.sn == sn)
-                    )).scalar_one_or_none()
-                    if device is not None and device.online:
-                        pending_offline.pop(sn)  # sudah online lagi lewat jalur lain
-                        continue
-                    if await _notify(alert, device):
-                        print(f"[telegram] Alert {alert.id} gagal sementara; dicoba lagi", flush=True)
-                        break
-                    pending_offline.pop(sn)
-                    print(f"[telegram] Alert {alert.id} (offline {sn}) terkirim setelah konfirmasi", flush=True)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            print(f"[telegram] Error: {exc}", flush=True)
-        await asyncio.sleep(POLL_S)
 
 
 async def send_test_message() -> list[dict]:
     """Untuk POST /notifications/telegram/test: kirim pesan uji ke semua chat."""
     text = (
         "🔔 <b>Tes notifikasi Skripsi GPS</b>\n"
-        f"Waktu: {_fmt_time(datetime.now(timezone.utc))}\n"
-        "Kalau pesan ini masuk, notifikasi tamper/offline/online/kuota akan dikirim ke chat ini."
+        f"Waktu: {fmt_time(datetime.now(timezone.utc))}\n"
+        "Kalau pesan ini masuk, notifikasi alat diusik akan dikirim ke chat ini."
     )
     _, results = await _send("sendMessage", {"text": text, "parse_mode": "HTML"})
     return results
 
 
 def start_notifier(loop: asyncio.AbstractEventLoop):
-    global _TASK
-    if _TASK is not None:
-        return
     if not is_configured():
         print("[telegram] TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_IDS belum diset -- notifikasi Telegram mati.", flush=True)
         return
-    _TASK = loop.create_task(_run())
-
-
-def stop_notifier():
-    global _TASK
-    if _TASK is not None:
-        _TASK.cancel()
-        _TASK = None
+    alert_notifier.start(loop, "telegram", notify, TYPES)
