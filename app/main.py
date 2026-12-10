@@ -1,11 +1,11 @@
-from datetime import datetime
+from datetime import datetime, timezone
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import models, schemas, telemetry, telegram_notifier
+from . import alert_notifier, models, push_notifier, schemas, telemetry, telegram_notifier
 from .auth import (
     create_access_token,
     get_current_user,
@@ -38,12 +38,13 @@ async def startup_event():
     print("[startup] starting MQTT client...", flush=True)
     start_mqtt_client(loop=loop)
     telegram_notifier.start_notifier(loop)
+    push_notifier.start_notifier(loop)
 
 
 @app.on_event("shutdown")
 async def shutdown_event():
     print("[shutdown] stopping MQTT client...", flush=True)
-    telegram_notifier.stop_notifier()
+    alert_notifier.stop_all()
     stop_mqtt_client()
 
 
@@ -171,6 +172,48 @@ async def telegram_test():
     if not telegram_notifier.is_configured():
         raise HTTPException(status_code=503, detail="TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_IDS belum diset di server")
     return {"results": await telegram_notifier.send_test_message()}
+
+
+@app.post("/notifications/push/test", dependencies=[Depends(require_admin)])
+async def push_test():
+    """Kirim pop-up uji ke semua perangkat yang terdaftar di push_tokens.
+    Hasil per perangkat: ok / retry / fail / unregistered (token dihapus)."""
+    if not push_notifier.is_configured():
+        raise HTTPException(status_code=503, detail="FCM_SERVICE_ACCOUNT_JSON belum diset di server")
+    return {"results": await push_notifier.send_test_message()}
+
+
+@app.post("/push/tokens", status_code=204)
+async def register_push_token(
+    payload: schemas.PushTokenIn,
+    db: AsyncSession = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    """Dipanggil app setelah login dan user mengizinkan notifikasi (juga saat
+    FCM memperbarui token). Idempoten: token yang sama cukup diperbarui."""
+    result = await db.execute(select(models.PushToken).where(models.PushToken.token == payload.token))
+    row = result.scalar_one_or_none()
+    if row is None:
+        row = models.PushToken(token=payload.token)
+        db.add(row)
+    row.platform = payload.platform
+    row.user_id = user.id
+    row.last_seen_at = datetime.now(timezone.utc)
+    await db.commit()
+
+
+@app.post("/push/tokens/delete", status_code=204)
+async def unregister_push_token(
+    payload: schemas.PushTokenIn,
+    db: AsyncSession = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    """Dipanggil app saat logout, supaya perangkat itu berhenti menerima push.
+    (POST, bukan DELETE ber-body, supaya aman lewat proxy mana pun.)"""
+    await db.execute(delete(models.PushToken).where(
+        models.PushToken.token == payload.token, models.PushToken.user_id == user.id
+    ))
+    await db.commit()
 
 
 @app.post(
